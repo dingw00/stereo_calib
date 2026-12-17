@@ -24,6 +24,10 @@ from stereo_utils import (
 
 # Skip another line if its y is closer than this (pixels) to the previous kept line.
 DEFAULT_MIN_DY = 10
+# delta_y 稳健离群阈值：k 倍 1.4826*MAD
+DEFAULT_OUTLIER_K = 3.0
+# MAD 退化（=0）时的保底尺度（像素）
+DEFAULT_OUTLIER_MAD_FLOOR = 1.0
 
 
 def parse_args(argv=None):
@@ -41,24 +45,97 @@ def parse_args(argv=None):
         default=DEFAULT_MIN_DY,
         help=f"相邻横线最小竖直间距（像素），默认 {DEFAULT_MIN_DY}",
     )
+    p.add_argument(
+        "--outlier_k",
+        type=float,
+        default=DEFAULT_OUTLIER_K,
+        help=f"delta_y 稳健离群阈值（k 倍 1.4826*MAD），默认 {DEFAULT_OUTLIER_K}",
+    )
+    p.add_argument(
+        "--outlier_mad_floor",
+        type=float,
+        default=DEFAULT_OUTLIER_MAD_FLOOR,
+        help=f"MAD 退化时的保底尺度（像素），默认 {DEFAULT_OUTLIER_MAD_FLOOR}",
+    )
     return p.parse_args(argv)
 
+
+def robust_inlier_mask(
+    values: np.ndarray,
+    k: float = DEFAULT_OUTLIER_K,
+    mad_floor: float = DEFAULT_OUTLIER_MAD_FLOOR,
+) -> np.ndarray:
+    """基于 median + MAD 的稳健离群点检测，返回 True 表示 inlier。
+
+    1.4826 是 MAD → 标准差的一致性系数（正态分布下 MAD*1.4826 ≈ σ）。
+    当 MAD 过小（例如 9 个 0 加 1 个 100 时 MAD 仍为 0）时用 mad_floor
+    作为保底尺度，避免 "σ=0 → 全部剔除 / 全部保留" 的退化。
+    """
+    if values.size == 0:
+        return np.zeros(0, dtype=bool)
+    med = float(np.median(values))
+    mad = float(np.median(np.abs(values - med)))
+    scale = max(1.4826 * mad, float(mad_floor))
+    return np.abs(values - med) <= k * scale
+
+def split_delta_inliers_outliers(
+    delta: np.ndarray,
+    k: float = DEFAULT_OUTLIER_K,
+    mad_floor: float = DEFAULT_OUTLIER_MAD_FLOOR,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    返回:
+        inlier_delta
+        outlier_delta
+        inlier_mask
+    """
+    mask = robust_inlier_mask(
+        delta,
+        k=k,
+        mad_floor=mad_floor,
+    )
+
+    return (
+        delta[mask],
+        delta[~mask],
+        mask,
+    )
 
 def draw_epipolar_lines(
     img: np.ndarray,
     left_corners: np.ndarray,
     min_dy: float,
-) -> np.ndarray:
+    right_corners: Optional[np.ndarray] = None,
+    outlier_k: float = DEFAULT_OUTLIER_K,
+    outlier_mad_floor: float = DEFAULT_OUTLIER_MAD_FLOOR,
+) -> Tuple[np.ndarray, int]:
+    """按左目角点画极线水平线。
+
+    若提供 right_corners，则用 delta_y = y_right - y_left 的稳健分布
+    剔除离群角点，仅用 inlier 角点的 y 值画线；返回 (结果图, 剔除的离群角点数)。
+    """
     out = img.copy()
     h, w = out.shape[:2]
-    ys = left_corners.reshape(-1, 2)[:, 1].tolist()
-    line_ys = select_sparse_ys(ys, min_dy)
+    lpts = left_corners.reshape(-1, 2)
+    ys = lpts[:, 1].astype(np.float64)
+    n_outliers = 0
+
+    if right_corners is not None:
+        rpts = right_corners.reshape(-1, 2)
+        if len(lpts) == len(rpts):
+            delta = rpts[:, 1].astype(np.float64) - ys
+            mask = robust_inlier_mask(delta, k=outlier_k, mad_floor=outlier_mad_floor)
+            n_outliers = int((~mask).sum())
+            if n_outliers > 0:
+                ys = ys[mask]
+
+    line_ys = select_sparse_ys(ys.tolist(), min_dy)
     for i, yi in enumerate(line_ys):
         if yi < 0 or yi >= h:
             continue
         color = rainbow_color(i)
         cv2.line(out, (0, yi), (w - 1, yi), color, 1, cv2.LINE_AA)
-    return out
+    return out, n_outliers
 
 
 def compute_delta_y(
@@ -108,13 +185,17 @@ def build_delta_y_stats(
 ) -> Dict[str, Any]:
     g = summarize_delta(all_delta)
     return {
-        "definition": "delta_y = y_right - y_left (right lower => positive)",
+        "definition": (
+            "delta_y = y_right - y_left "
+            "(right lower => positive), "
+            "all statistics are computed after robust outlier removal"
+        ),
         "variance": "population (ddof=0)",
         "unit": "pixel",
         "images": per_image,
         "global": {
             "n_images": len(per_image),
-            "n_points": g["n"],
+            "n_inlier_points": g["n"],
             "mean": g["mean"],
             "var": g["var"],
             "mean_abs": g["mean_abs"],
@@ -138,28 +219,15 @@ def _scatter_pair(
         xs = [im[x_key] for im in images]
         ys = [im[y_key] for im in images]
         ax.scatter(
-            xs,
-            ys,
-            s=48,
-            c="#1f77b4",
-            alpha=0.85,
-            edgecolors="white",
-            linewidths=0.6,
-            label=f"per image (n={len(images)})",
-            zorder=2,
+            xs, ys, s=48, c="#1f77b4", alpha=0.85,
+            edgecolors="white", linewidths=0.6,
+            label=f"per image (n={len(images)})", zorder=2,
         )
     gx, gy = glob.get(x_key), glob.get(y_key)
     if gx is not None and gy is not None:
         ax.scatter(
-            [gx],
-            [gy],
-            s=160,
-            c="#d62728",
-            marker="*",
-            edgecolors="black",
-            linewidths=0.5,
-            label="global",
-            zorder=3,
+            [gx], [gy], s=160, c="#d62728", marker="*",
+            edgecolors="black", linewidths=0.5, label="global", zorder=3,
         )
     if vline0:
         ax.axvline(0.0, color="#888888", linestyle="--", linewidth=1, zorder=1)
@@ -184,25 +252,12 @@ def plot_delta_y_scatter(stats: Dict[str, Any], out_path: Path) -> None:
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     _scatter_pair(
-        axes[0],
-        images,
-        glob,
-        "mean",
-        "var",
-        "delta_y mean (px)",
-        "delta_y var (px²)",
-        "mean vs var",
-        vline0=True,
+        axes[0], images, glob, "mean", "var",
+        "delta_y mean (px)", "delta_y var (px²)", "mean vs var", vline0=True,
     )
     _scatter_pair(
-        axes[1],
-        images,
-        glob,
-        "mean_abs",
-        "max_abs",
-        "mean(|dy|) (px)",
-        "max(|dy|) (px)",
-        "mean(|dy|) vs max(|dy|)",
+        axes[1], images, glob, "mean_abs", "max_abs",
+        "mean(|dy|) (px)", "max(|dy|) (px)", "mean(|dy|) vs max(|dy|)",
     )
     fig.suptitle("delta_y = y_right - y_left", fontsize=12)
     fig.tight_layout()
@@ -245,6 +300,7 @@ def main(argv=None) -> int:
 
     ok = 0
     skipped = 0
+    total_outliers = 0
     per_image_stats: List[Dict[str, Any]] = []
     all_delta_list: List[np.ndarray] = []
 
@@ -280,11 +336,56 @@ def main(argv=None) -> int:
                 print(f"[警告] {e}，跳过该图统计: {path.name}")
                 delta = None
             else:
-                s = summarize_delta(delta)
-                per_image_stats.append({"file": path.name, **s})
-                all_delta_list.append(delta)
+                (
+                    inlier_delta,
+                    outlier_delta,
+                    mask,
+                ) = split_delta_inliers_outliers(
+                    delta,
+                    k=args.outlier_k,
+                    mad_floor=args.outlier_mad_floor,
+                )
 
-        vis = draw_epipolar_lines(img, left_corners, args.min_dy)
+                s = summarize_delta(inlier_delta)
+
+                outlier_indices = np.where(~mask)[0]
+
+                per_image_stats.append(
+                    {
+                        "file": path.name,
+
+                        # 统计仅针对 inlier
+                        **s,
+
+                        "n_outliers": int(outlier_delta.size),
+
+                        "outliers": [
+                            {
+                                "corner_idx": int(idx),
+                                "delta_y": float(delta[idx]),
+                            }
+                            for idx in outlier_indices
+                        ],
+                    }
+                )
+
+                # 全局统计也仅使用 inlier
+                all_delta_list.append(inlier_delta)
+
+        # --- 画极线：右目存在时先稳健剔除 delta_y 离群角点 ---
+        vis, n_outliers = draw_epipolar_lines(
+            img, left_corners, args.min_dy,
+            right_corners=right_corners,
+            outlier_k=args.outlier_k,
+            outlier_mad_floor=args.outlier_mad_floor,
+        )
+        if n_outliers > 0:
+            print(
+                f"[信息] {path.name}: 剔除 {n_outliers} 个 delta_y 离群角点用于画线"
+                f"（共 {left_corners.reshape(-1, 2).shape[0]} 个）"
+            )
+            total_outliers += n_outliers
+
         out_path = out_dir / path.name
         if not cv2.imwrite(str(out_path), vis):
             print(f"[警告] 写入失败，跳过: {out_path}")
@@ -309,12 +410,13 @@ def main(argv=None) -> int:
     print(f"输出目录: {out_dir}")
     print(f"棋盘格内角点: cols={cols}, rows={rows}")
     print(f"成功 {ok} 张，跳过 {skipped} 张，共 {len(images)} 张")
+    print(f"画线时累计剔除 delta_y 离群角点: {total_outliers} 个")
     print(f"delta_y 统计: {stats_path}")
     if plot_path is not None:
         print(f"delta_y 散点图: {plot_path}")
     g = stats["global"]
     print(
-        f"全局 n_points={g['n_points']}, mean={g['mean']}, var={g['var']}, "
+        f"全局 n_inlier_points={g['n_inlier_points']}, mean={g['mean']}, var={g['var']}, "
         f"mean(|dy|)={g['mean_abs']}, max(|dy|)={g['max_abs']} "
         f"（参与统计 {g['n_images']} 张）"
     )

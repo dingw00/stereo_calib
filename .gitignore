@@ -11,3 +11,4 @@ chessboard/
 .scripts/
 .vscode/
 docs/superpowers/
+tests/
